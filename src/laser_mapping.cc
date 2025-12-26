@@ -658,34 +658,44 @@ void LaserMapping::MapIncremental() {
 
 
 void LaserMapping::ObsModelOurs(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_data) {
+    // 获取平面点云和非平面点云的数量
     int plane_n_pts = (int) scan_down_body_plane_->size();
     int other_n_pts = (int) scan_down_body_other_->size();
+    // 计算总点云数量
     int total_n_pts = plane_n_pts + other_n_pts;
+    // 创建一个索引向量，用于存储所有点的索引
     std::vector<size_t> index_all(total_n_pts);
+    // 初始化索引向量
     for (size_t i = 0; i < total_n_pts; ++i) {
         index_all[i] = i;
     }
+    // 分别为平面点云和非平面点云创建索引向量
     std::vector<size_t> index_plane(index_all.begin(), index_all.begin() + plane_n_pts);
     std::vector<size_t> index_other(index_all.begin(), index_all.begin() + other_n_pts);
     
+    // 使用Timer类来评估以下代码块的性能
     Timer::Evaluate([&, this]() {
+            // 获取当前平面跟踪器中的平面数量和最后一个平面
             const int n_planes = plane_tracker_.NumPlanes();
             auto &last_planes = plane_tracker_.LastPlanes();
             
-            // R_wb * R_bl
+            // 计算从世界坐标系到激光雷达坐标系的旋转和平移
             auto R_wl = (s.rot * s.offset_R_L_I).cast<float>();
             auto t_wl = (s.rot * s.offset_T_L_I + s.pos).cast<float>();
 
+            // 并行处理平面点云，转换到世界坐标系并选择最近的平面
             std::for_each(std::execution::par_unseq,
                           index_plane.begin(), index_plane.end(), [&](const size_t &i) {
+                // 获取身体坐标系中的点
                 PointType &point_body = scan_down_body_plane_->points[i];
                 PointType point_world;
 
-                /* transform to world frame */
+                // 将点从身体坐标系转换到世界坐标系
                 common::V3F p_body = point_body.getVector3fMap();
                 point_world.getVector3fMap() = R_wl * p_body + t_wl;
                 point_world.intensity = point_body.intensity;
 
+                // 如果EKF已经收敛，则寻找最近的平面
                 if (ekfom_data.converge) {
                     float min_dist = std::numeric_limits<float>::max();
                     for (auto &candidate_plane : last_planes) {
@@ -697,6 +707,7 @@ void LaserMapping::ObsModelOurs(state_ikfom &s, esekfom::dyn_share_datastruct<do
                         }
                     }
                 }
+                // 如果点被选择，计算残差
                 if (point_selected_surf_[i]) {
                     auto temp = point_world.getVector4fMap();
                     temp[3] = 1.0;
@@ -708,27 +719,33 @@ void LaserMapping::ObsModelOurs(state_ikfom &s, esekfom::dyn_share_datastruct<do
                 }
             });
             
+            // 并行处理非平面点云，转换到世界坐标系并选择最近的点
             std::for_each(std::execution::par_unseq,
                           index_other.begin(), index_other.end(), [&](const size_t &i) {
+                // 获取身体坐标系中的点
                 PointType &point_body = scan_down_body_other_->points[i];
                 PointType point_world;
                 
-                /* transform to world frame */
+                // 将点从身体坐标系转换到世界坐标系
                 common::V3F p_body = point_body.getVector3fMap();
                 point_world.getVector3fMap() = R_wl * p_body + t_wl;
                 point_world.intensity = point_body.intensity;
 
+                // 计算索引
                 int idx = i + plane_n_pts;
                 auto &points_near = nearest_points_[i];
+                // 如果EKF已经收敛，则寻找最近的表面
                 if (ekfom_data.converge) {
-                    /** Find the closest surfaces in the map **/
+                    // 获取最近的点
                     ivox_->GetClosestPoint(point_world, points_near, options::NUM_MATCH_POINTS);
                     point_selected_surf_[idx] = points_near.size() >= options::MIN_NUM_MATCH_POINTS;
                     if (point_selected_surf_[idx]) {
+                        // 估计平面
                         point_selected_surf_[idx] =
                             common::esti_plane(plane_coef_[idx], points_near, options::ESTI_PLANE_THRESHOLD);
                     }
                 }
+                // 如果点被选择，计算残差
                 if (point_selected_surf_[idx]) {
                     auto temp = point_world.getVector4fMap();
                     temp[3] = 1.0;
@@ -736,18 +753,18 @@ void LaserMapping::ObsModelOurs(state_ikfom &s, esekfom::dyn_share_datastruct<do
                     bool valid_corr = p_body.norm() > 81 * pd2 * pd2;
                     if (valid_corr) {
                         residuals_[idx] = pd2;
-//                    } else {
-//                        point_selected_surf_[idx] = false;
                     }
                 }
             });
         }, "    ObsModelOurs (Lidar Match)");
 
+    // 计算有效特征点的数量
     effect_feat_num_ = 0;
     corr_pts_.resize(total_n_pts);
     corr_norm_.resize(total_n_pts);
     for (int i = 0; i < total_n_pts; i++) {
         if (point_selected_surf_[i]) {
+            // 存储有效的平面系数和点
             corr_norm_[effect_feat_num_] = plane_coef_[i];
             if (i < plane_n_pts) {
                 corr_pts_[effect_feat_num_] = scan_down_body_plane_->points[i].getVector4fMap();
@@ -759,18 +776,21 @@ void LaserMapping::ObsModelOurs(state_ikfom &s, esekfom::dyn_share_datastruct<do
             effect_feat_num_++;
         }
     }
+    // 调整大小以匹配有效特征点的数量
     corr_pts_.resize(effect_feat_num_);
     corr_norm_.resize(effect_feat_num_);
 
+    // 如果没有有效的点，则标记EKF数据无效并返回
     if (effect_feat_num_ < 1) {
         ekfom_data.valid = false;
         LOG(WARNING) << "No Effective Points!";
         return;
     }
 
+    // 使用Timer类来评估以下代码块的性能
     Timer::Evaluate(
         [&, this]() {
-            /*** Computation of Measurement Jacobian matrix H and measurements vector ***/
+            // 初始化测量雅可比矩阵H和测量向量
             ekfom_data.h_x = Eigen::MatrixXd::Zero(effect_feat_num_, 12);  // 23
             ekfom_data.h.resize(effect_feat_num_);
 
@@ -779,6 +799,7 @@ void LaserMapping::ObsModelOurs(state_ikfom &s, esekfom::dyn_share_datastruct<do
             const common::V3F off_t = s.offset_T_L_I.cast<float>();
             const common::M3F Rt = s.rot.toRotationMatrix().transpose().cast<float>();
 
+            // 并行处理所有有效点，计算测量雅可比矩阵H
             std::for_each(std::execution::par_unseq,
                           index_all.begin(), index_all.end(), [&](const size_t &i) {
                 common::V3F point_this_be = corr_pts_[i].head<3>();
@@ -786,10 +807,10 @@ void LaserMapping::ObsModelOurs(state_ikfom &s, esekfom::dyn_share_datastruct<do
                 common::V3F point_this = off_R * point_this_be + off_t;
                 common::M3F point_crossmat = SKEW_SYM_MATRIX(point_this);
 
-                /*** get the normal vector of closest surface/corner ***/
+                // 获取最近表面/角点的法向量
                 common::V3F norm_vec = corr_norm_[i].head<3>();
 
-                /*** calculate the Measurement Jacobian matrix H ***/
+                // 计算测量雅可比矩阵H
                 common::V3F C(Rt * norm_vec);
                 common::V3F A(point_crossmat * C);
 
@@ -801,7 +822,7 @@ void LaserMapping::ObsModelOurs(state_ikfom &s, esekfom::dyn_share_datastruct<do
                     ekfom_data.h_x.block<1, 12>(i, 0) << norm_vec[0], norm_vec[1], norm_vec[2], A[0], A[1], A[2], 0.0,
                         0.0, 0.0, 0.0, 0.0, 0.0;
                 }
-                /*** Measurement: distance to the closest surface/corner ***/
+                // 测量：到最近表面/角点的距离
                 ekfom_data.h(i) = -corr_pts_[i][3];
             });
         }, "    ObsModelOurs (IEKF Build Jacobian)");
